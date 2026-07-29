@@ -354,7 +354,7 @@ AGENTTEAMS_ROOT_DIR=/srv/agentteams \
   bash <(curl -fsSL https://raw.githubusercontent.com/agentscope-ai/AgentTeams/main/install/agentteams-install.sh)
 ```
 
-The installer creates `data`, `dashboard`, `manager`, `share`, and `config`. It bind-backs the existing data and dashboard named volumes to the first two directories and refuses a same-name volume that is ordinary or points elsewhere. Pass the same variable on every later invocation. Root-mode uninstall/reinstall preserves the root tree and configuration; behavior is unchanged when the variable is unset.
+The installer creates `data`, `dashboard`, `manager`, `share`, and `config`. It bind-backs the existing data and dashboard named volumes to the first two directories and refuses a same-name volume that is ordinary or points elsewhere. Pass the same variable on every later invocation. If you explicitly place `AGENTTEAMS_ENV_FILE` elsewhere, `config/agentteams-env-file.path` records its canonical path so root-only later invocations find it directly. Root-mode uninstall/reinstall preserves the root tree and configuration; behavior is unchanged when the variable is unset.
 
 ## Uninstall
 

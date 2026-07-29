@@ -21,6 +21,7 @@ eval "$(
         -e '/^_runtime_root_enabled()/,/^}/p' \
         -e '/^_runtime_root_preserves_data()/,/^}/p' \
         -e '/^_init_runtime_root_layout()/,/^}/p' \
+        -e '/^_cleanup_runtime_host_state()/,/^}/p' \
         -e '/^_ensure_bind_backed_volume()/,/^}/p' \
         "${INSTALLER}"
 )"
@@ -29,6 +30,7 @@ for helper in \
     _runtime_root_enabled \
     _runtime_root_preserves_data \
     _init_runtime_root_layout \
+    _cleanup_runtime_host_state \
     _ensure_bind_backed_volume
 do
     if ! declare -F "${helper}" >/dev/null; then
@@ -80,6 +82,49 @@ _init_runtime_root_layout create
 [ "${AGENTTEAMS_ENV_FILE}" = "${TEST_TMP}/custom.env" ] || die "env override was replaced"
 [ "${AGENTTEAMS_WORKSPACE_DIR}" = "${TEST_TMP}/custom-manager" ] || die "workspace override was replaced"
 [ "${AGENTTEAMS_HOST_SHARE_DIR}" = "${TEST_TMP}/custom-share" ] || die "share override was replaced"
+
+DISCOVERY_ROOT="${TEST_TMP}/env-discovery-root"
+DISCOVERY_ENV="${TEST_TMP}/custom-config/manager.env"
+mkdir -p "$(dirname "${DISCOVERY_ENV}")"
+(
+    reset_layout_vars
+    AGENTTEAMS_ROOT_DIR="${DISCOVERY_ROOT}"
+    AGENTTEAMS_ENV_FILE="${DISCOVERY_ENV}"
+    _init_runtime_root_layout create
+    [ "${AGENTTEAMS_ENV_FILE}" = "$(realpath -m "${DISCOVERY_ENV}")" ] || \
+        die "first invocation did not preserve the custom env path"
+    printf 'AGENTTEAMS_ROOT_DIR=%s\n' "${AGENTTEAMS_ROOT_DIR}" > "${AGENTTEAMS_ENV_FILE}"
+)
+reset_layout_vars
+AGENTTEAMS_ROOT_DIR="${DISCOVERY_ROOT}"
+_init_runtime_root_layout create
+[ "${AGENTTEAMS_ENV_FILE}" = "$(realpath -m "${DISCOVERY_ENV}")" ] || \
+    die "root-only repeat did not rediscover the custom env path"
+[ -f "${AGENTTEAMS_ENV_FILE}" ] || die "root-only repeat did not select the existing custom env file"
+
+UPDATED_DISCOVERY_ENV="${TEST_TMP}/updated-custom-config/manager.env"
+(
+    reset_layout_vars
+    AGENTTEAMS_ROOT_DIR="${DISCOVERY_ROOT}"
+    AGENTTEAMS_ENV_FILE="${UPDATED_DISCOVERY_ENV}"
+    _init_runtime_root_layout create
+)
+reset_layout_vars
+AGENTTEAMS_ROOT_DIR="${DISCOVERY_ROOT}"
+_init_runtime_root_layout create
+[ "${AGENTTEAMS_ENV_FILE}" = "$(realpath -m "${UPDATED_DISCOVERY_ENV}")" ] || \
+    die "a later explicit env override did not deterministically update discovery metadata"
+
+INVALID_POINTER_ROOT="${TEST_TMP}/invalid-env-pointer-root"
+mkdir -p "${INVALID_POINTER_ROOT}/config"
+printf 'relative/manager.env\n' > "${INVALID_POINTER_ROOT}/config/agentteams-env-file.path"
+if (
+    reset_layout_vars
+    AGENTTEAMS_ROOT_DIR="${INVALID_POINTER_ROOT}"
+    _init_runtime_root_layout preserve >/dev/null 2>&1
+); then
+    die "relative env discovery metadata was accepted"
+fi
 
 reset_layout_vars
 _init_runtime_root_layout create
@@ -185,17 +230,33 @@ if (_ensure_bind_backed_volume "wrong-bind" "${VOLUME_ROOT}/data" >/dev/null 2>&
 fi
 [ -f "${FAKE_STATE}/wrong-bind" ] || die "conflicting bind volume was deleted"
 
-unset AGENTTEAMS_ROOT_DIR
-if _runtime_root_preserves_data; then
-    die "root-unset cleanup would preserve upstream data"
-fi
-AGENTTEAMS_ROOT_DIR="${TEST_TMP}/preserved"
-_runtime_root_preserves_data || die "root-mode cleanup would delete host data"
+PRESERVED_ROOT="${TEST_TMP}/preserved"
+PRESERVED_WORKSPACE="${PRESERVED_ROOT}/manager"
+PRESERVED_ENV="${PRESERVED_ROOT}/config/agentteams-manager.env"
+PRESERVED_DATA="${PRESERVED_ROOT}/data/sentinel.db"
+mkdir -p "${PRESERVED_WORKSPACE}" "$(dirname "${PRESERVED_ENV}")" "$(dirname "${PRESERVED_DATA}")"
+printf 'workspace\n' > "${PRESERVED_WORKSPACE}/sentinel.txt"
+printf 'config\n' > "${PRESERVED_ENV}"
+printf 'data\n' > "${PRESERVED_DATA}"
+_cleanup_runtime_host_state "${PRESERVED_ROOT}" "${PRESERVED_WORKSPACE}" "${PRESERVED_ENV}"
+[ -f "${PRESERVED_WORKSPACE}/sentinel.txt" ] || die "root-mode cleanup deleted the workspace sentinel"
+[ -f "${PRESERVED_ENV}" ] || die "root-mode cleanup deleted the env sentinel"
+[ -f "${PRESERVED_DATA}" ] || die "root-mode cleanup deleted the data sentinel"
+
+LEGACY_WORKSPACE="${TEST_TMP}/legacy-manager"
+LEGACY_ENV="${TEST_TMP}/legacy-manager.env"
+mkdir -p "${LEGACY_WORKSPACE}"
+printf 'workspace\n' > "${LEGACY_WORKSPACE}/sentinel.txt"
+printf 'config\n' > "${LEGACY_ENV}"
+_cleanup_runtime_host_state "" "${LEGACY_WORKSPACE}" "${LEGACY_ENV}"
+[ ! -e "${LEGACY_WORKSPACE}" ] || die "root-unset cleanup preserved the managed workspace"
+[ ! -e "${LEGACY_ENV}" ] || die "root-unset cleanup preserved the managed env file"
 
 reinstall_block="$(sed -n '/        2|reinstall)/,/            ;;/p' "${INSTALLER}")"
 uninstall_block="$(sed -n '/^uninstall_agentteams()/,/^}/p' "${INSTALLER}")"
-grep -Fq '_runtime_root_preserves_data' <<<"${reinstall_block}" || die "reinstall does not guard root data"
-grep -Fq '_runtime_root_preserves_data' <<<"${uninstall_block}" || die "uninstall does not guard root data"
+grep -Fq '_cleanup_runtime_host_state' <<<"${reinstall_block}" || die "reinstall does not use production host-state cleanup"
+grep -Fq '_cleanup_runtime_host_state' <<<"${uninstall_block}" || die "uninstall does not use production host-state cleanup"
+grep -Fq 'uninstall.removing_workspace_elevated' "${INSTALLER}" || die "elevated workspace cleanup fallback was removed"
 grep -Fq '_ensure_bind_backed_volume "${AGENTTEAMS_DATA_DIR}" "${AGENTTEAMS_ROOT_DATA_DIR}"' "${INSTALLER}" || \
     die "main data volume is not wired to the bind helper"
 grep -Fq '_ensure_bind_backed_volume "agentteams-dashboard-data" "${AGENTTEAMS_ROOT_DASHBOARD_DIR}"' "${INSTALLER}" || \

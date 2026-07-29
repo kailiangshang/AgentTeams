@@ -157,7 +157,7 @@ _runtime_root_preserves_data() {
 
 _init_runtime_root_layout() {
     local mode="${1:-create}"
-    local canonical_root
+    local canonical_root env_pointer env_pointer_lines discovered_env requested_env pointer_tmp
 
     _runtime_root_enabled || return 0
     [ "$(uname -s)" = "Linux" ] || die "AGENTTEAMS_ROOT_DIR is supported only on Linux."
@@ -172,7 +172,26 @@ _init_runtime_root_layout() {
     AGENTTEAMS_ROOT_DIR="${canonical_root}"
     AGENTTEAMS_ROOT_DATA_DIR="${AGENTTEAMS_ROOT_DIR}/data"
     AGENTTEAMS_ROOT_DASHBOARD_DIR="${AGENTTEAMS_ROOT_DIR}/dashboard"
-    AGENTTEAMS_ENV_FILE="${AGENTTEAMS_ENV_FILE:-${AGENTTEAMS_ROOT_DIR}/config/agentteams-manager.env}"
+    env_pointer="${AGENTTEAMS_ROOT_DIR}/config/agentteams-env-file.path"
+    requested_env="${AGENTTEAMS_ENV_FILE:-}"
+    if [ -n "${requested_env}" ]; then
+        AGENTTEAMS_ENV_FILE="$(realpath -m -- "${requested_env}")"
+    elif [ -e "${env_pointer}" ] || [ -L "${env_pointer}" ]; then
+        [ -f "${env_pointer}" ] && [ ! -L "${env_pointer}" ] || \
+            die "Invalid AgentTeams env-file discovery metadata: ${env_pointer} must be a regular file."
+        env_pointer_lines="$(wc -l < "${env_pointer}" | tr -d '[:space:]')"
+        [ "${env_pointer_lines}" = "1" ] || \
+            die "Invalid AgentTeams env-file discovery metadata: ${env_pointer} must contain exactly one line."
+        IFS= read -r discovered_env < "${env_pointer}" || \
+            die "Could not read AgentTeams env-file discovery metadata: ${env_pointer}."
+        case "${discovered_env}" in
+            /*) ;;
+            *) die "Invalid AgentTeams env-file discovery metadata: env path must be absolute." ;;
+        esac
+        AGENTTEAMS_ENV_FILE="$(realpath -m -- "${discovered_env}")"
+    else
+        AGENTTEAMS_ENV_FILE="${AGENTTEAMS_ROOT_DIR}/config/agentteams-manager.env"
+    fi
     AGENTTEAMS_WORKSPACE_DIR="${AGENTTEAMS_WORKSPACE_DIR:-${AGENTTEAMS_ROOT_DIR}/manager}"
     AGENTTEAMS_HOST_SHARE_DIR="${AGENTTEAMS_HOST_SHARE_DIR:-${AGENTTEAMS_ROOT_DIR}/share}"
     export AGENTTEAMS_ROOT_DIR AGENTTEAMS_ROOT_DATA_DIR AGENTTEAMS_ROOT_DASHBOARD_DIR
@@ -185,7 +204,45 @@ _init_runtime_root_layout() {
             "${AGENTTEAMS_ROOT_DIR}/manager" \
             "${AGENTTEAMS_ROOT_DIR}/share" \
             "${AGENTTEAMS_ROOT_DIR}/config"
+        pointer_tmp="${env_pointer}.tmp.$$"
+        if ! (umask 077 && printf '%s\n' "${AGENTTEAMS_ENV_FILE}" > "${pointer_tmp}"); then
+            rm -f -- "${pointer_tmp}"
+            die "Could not write AgentTeams env-file discovery metadata under ${AGENTTEAMS_ROOT_DIR}."
+        fi
+        if ! mv -f -- "${pointer_tmp}" "${env_pointer}"; then
+            rm -f -- "${pointer_tmp}"
+            die "Could not activate AgentTeams env-file discovery metadata under ${AGENTTEAMS_ROOT_DIR}."
+        fi
     fi
+}
+
+_cleanup_runtime_host_state() {
+    local root_dir="${1:-}"
+    local workspace_dir="${2:-}"
+    local env_file="${3:-}"
+    local cleanup_image="${4:-}"
+
+    _runtime_root_preserves_data "${root_dir}" && return 0
+
+    if [ -n "${workspace_dir}" ] && [ -d "${workspace_dir}" ]; then
+        rm -rf "${workspace_dir}" 2>/dev/null || true
+        if [ -d "${workspace_dir}" ] && [ -n "${cleanup_image}" ]; then
+            log "$(msg uninstall.removing_workspace_elevated)"
+            local workspace_parent workspace_base
+            workspace_parent=$(dirname "${workspace_dir}")
+            workspace_base=$(basename "${workspace_dir}")
+            ${DOCKER_CMD} run --rm --entrypoint sh \
+                -v "${workspace_parent}:/host-parent" \
+                "${cleanup_image}" \
+                -c "rm -rf /host-parent/${workspace_base}" 2>/dev/null || true
+        fi
+    fi
+    if [ -n "${env_file}" ] && [ -f "${env_file}" ]; then
+        rm -f "${env_file}" 2>/dev/null || true
+    fi
+
+    { [ -z "${workspace_dir}" ] || { [ ! -e "${workspace_dir}" ] && [ ! -L "${workspace_dir}" ]; }; } &&
+        { [ -z "${env_file}" ] || { [ ! -e "${env_file}" ] && [ ! -L "${env_file}" ]; }; }
 }
 
 _ensure_bind_backed_volume() {
@@ -2083,15 +2140,17 @@ step_existing() {
             if ! _runtime_root_preserves_data "${existing_root}"; then
                 if [ -d "${existing_workspace}" ]; then
                     log "$(msg install.reinstall.removing_workspace "${existing_workspace}")"
-                    rm -rf "${existing_workspace}" || die "$(msg install.reinstall.failed_rm_workspace)"
                 fi
                 if [ -f "${existing_env}" ]; then
                     log "$(msg install.reinstall.removing_env "${existing_env}")"
-                    rm -f "${existing_env}"
                 fi
-                unset AGENTTEAMS_WORKSPACE_DIR
             else
                 log "$(msg install.reinstall.preserve_root "${existing_root}")"
+            fi
+            _cleanup_runtime_host_state "${existing_root}" "${existing_workspace}" "${existing_env}" || \
+                die "$(msg install.reinstall.failed_rm_workspace)"
+            if ! _runtime_root_preserves_data "${existing_root}"; then
+                unset AGENTTEAMS_WORKSPACE_DIR
             fi
             log "$(msg install.reinstall.cleanup_done)"
             return 0
@@ -4671,28 +4730,14 @@ uninstall_agentteams() {
         ${DOCKER_CMD} network rm agentteams-net >/dev/null 2>&1 || true
     fi
 
-    # Remove workspace directory
+    # Remove workspace and env-file host state
     if ! _runtime_root_preserves_data "${root_dir}" && [ -n "${workspace_dir}" ] && [ -d "${workspace_dir}" ]; then
         log "$(msg uninstall.removing_workspace "${workspace_dir}")"
-        rm -rf "${workspace_dir}" 2>/dev/null || true
-        if [ -d "${workspace_dir}" ]; then
-            log "$(msg uninstall.removing_workspace_elevated)"
-            local _parent _base
-            _parent=$(dirname "${workspace_dir}")
-            _base=$(basename "${workspace_dir}")
-            local _rm_image="${manager_image:-busybox}"
-            ${DOCKER_CMD} run --rm --entrypoint sh \
-                -v "${_parent}:/host-parent" \
-                "${_rm_image}" \
-                -c "rm -rf /host-parent/${_base}" 2>/dev/null || true
-        fi
     fi
-
-    # Remove env file
     if ! _runtime_root_preserves_data "${root_dir}" && [ -f "${env_file}" ]; then
         log "$(msg uninstall.removing_env "${env_file}")"
-        rm -f "${env_file}"
     fi
+    _cleanup_runtime_host_state "${root_dir}" "${workspace_dir}" "${env_file}" "${manager_image:-busybox}" || true
     if _runtime_root_preserves_data "${root_dir}"; then
         log "$(msg uninstall.preserve_root "${root_dir}")"
     fi
