@@ -78,6 +78,15 @@ The installer walks you through:
 3. Select network mode (local-only or external access)
 4. Wait for setup to complete
 
+On Linux, you can keep all persistent state below one host directory:
+
+```bash
+AGENTTEAMS_ROOT_DIR=/srv/agentteams \
+  bash <(curl -sSL https://raw.githubusercontent.com/agentscope-ai/AgentTeams/main/install/agentteams-install.sh)
+```
+
+This creates `data`, `dashboard`, `manager`, `share`, and `config` subdirectories. The two data subdirectories back the existing named Docker volumes. Reuse the same `AGENTTEAMS_ROOT_DIR` for upgrades and uninstall; root-mode uninstall preserves this directory and its configuration. See [install/README.md](install/README.md#unified-persistent-root-linux-optional) for conflict and compatibility details.
+
 ### Access
 
 Open http://127.0.0.1:18088 in your browser and log in to Element Web. The Manager will greet you and explain how to create your first Worker.
@@ -108,7 +117,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/agentscope-ai/AgentTeams/mai
 Set-ExecutionPolicy Bypass -Scope Process -Force; $wc=New-Object Net.WebClient; $wc.Encoding=[Text.Encoding]::UTF8; $s=$wc.DownloadString('https://raw.githubusercontent.com/agentscope-ai/AgentTeams/main/install/agentteams-install.ps1'); & ([scriptblock]::Create($s)) uninstall
 ```
 
-This removes all AgentTeams containers (Manager, Workers, docker-proxy), Docker volume, network, env file, workspace directory, and install log.
+Without `AGENTTEAMS_ROOT_DIR`, this removes all AgentTeams containers (Manager, Workers, docker-proxy), Docker volume, network, env file, workspace directory, and install log. Root mode removes runtime objects but preserves the configured root tree and its data.
 
 ## Install on Kubernetes (Helm)
 
