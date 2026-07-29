@@ -26,6 +26,7 @@
 #   AGENTTEAMS_MATRIX_DOMAIN      Matrix domain        (default: matrix-local.agentteams.io:18080)
 #   AGENTTEAMS_MOUNT_SOCKET       Mount container runtime socket (default: 1)
 #   AGENTTEAMS_DATA_DIR           Docker volume name for persistent data (default: agentteams-data)
+#   AGENTTEAMS_ROOT_DIR           Linux host root for all persistent state (opt-in)
 #   AGENTTEAMS_WORKSPACE_DIR      Host directory for manager workspace (default: ~/agentteams-manager)
 #   AGENTTEAMS_VERSION            Image tag            (default: latest)
 #   AGENTTEAMS_REGISTRY           Image registry       (default: auto-detected by timezone)
@@ -95,6 +96,14 @@ _controller_env_prefix() {
         printf '%s' 'AGENTTEAMS_'
     fi
 }
+
+_controller_storage_prefix() {
+    if _use_legacy_image_env "$1"; then
+        printf '%s' 'hiclaw/agentteams-storage'
+    else
+        printf '%s' 'agentteams/agentteams-storage'
+    fi
+}
 AGENTTEAMS_NON_INTERACTIVE="${AGENTTEAMS_NON_INTERACTIVE:-0}"
 AGENTTEAMS_MOUNT_SOCKET="${AGENTTEAMS_MOUNT_SOCKET:-1}"
 AGENTTEAMS_DOCKER_PROXY="${AGENTTEAMS_DOCKER_PROXY:-1}"
@@ -137,6 +146,142 @@ die() {
     error "$1"
     exit 1
 }
+
+_runtime_root_enabled() {
+    [ -n "${AGENTTEAMS_ROOT_DIR:-}" ]
+}
+
+_runtime_root_preserves_data() {
+    [ -n "${1:-${AGENTTEAMS_ROOT_DIR:-}}" ]
+}
+
+_init_runtime_root_layout() {
+    local mode="${1:-create}"
+    local canonical_root env_pointer env_pointer_lines discovered_env requested_env pointer_tmp
+
+    _runtime_root_enabled || return 0
+    [ "$(uname -s)" = "Linux" ] || die "AGENTTEAMS_ROOT_DIR is supported only on Linux."
+    case "${AGENTTEAMS_ROOT_DIR}" in
+        /*) ;;
+        *) die "AGENTTEAMS_ROOT_DIR must be an absolute path." ;;
+    esac
+    command -v realpath >/dev/null 2>&1 || die "AGENTTEAMS_ROOT_DIR requires the realpath command."
+    canonical_root="$(realpath -m -- "${AGENTTEAMS_ROOT_DIR}")"
+    [ "${canonical_root}" != "/" ] || die "AGENTTEAMS_ROOT_DIR cannot be the filesystem root (/)."
+
+    AGENTTEAMS_ROOT_DIR="${canonical_root}"
+    AGENTTEAMS_ROOT_DATA_DIR="${AGENTTEAMS_ROOT_DIR}/data"
+    AGENTTEAMS_ROOT_DASHBOARD_DIR="${AGENTTEAMS_ROOT_DIR}/dashboard"
+    env_pointer="${AGENTTEAMS_ROOT_DIR}/config/agentteams-env-file.path"
+    requested_env="${AGENTTEAMS_ENV_FILE:-}"
+    if [ -n "${requested_env}" ]; then
+        AGENTTEAMS_ENV_FILE="$(realpath -m -- "${requested_env}")"
+    elif [ -e "${env_pointer}" ] || [ -L "${env_pointer}" ]; then
+        [ -f "${env_pointer}" ] && [ ! -L "${env_pointer}" ] || \
+            die "Invalid AgentTeams env-file discovery metadata: ${env_pointer} must be a regular file."
+        env_pointer_lines="$(wc -l < "${env_pointer}" | tr -d '[:space:]')"
+        [ "${env_pointer_lines}" = "1" ] || \
+            die "Invalid AgentTeams env-file discovery metadata: ${env_pointer} must contain exactly one line."
+        IFS= read -r discovered_env < "${env_pointer}" || \
+            die "Could not read AgentTeams env-file discovery metadata: ${env_pointer}."
+        case "${discovered_env}" in
+            /*) ;;
+            *) die "Invalid AgentTeams env-file discovery metadata: env path must be absolute." ;;
+        esac
+        AGENTTEAMS_ENV_FILE="$(realpath -m -- "${discovered_env}")"
+    else
+        AGENTTEAMS_ENV_FILE="${AGENTTEAMS_ROOT_DIR}/config/agentteams-manager.env"
+    fi
+    AGENTTEAMS_WORKSPACE_DIR="${AGENTTEAMS_WORKSPACE_DIR:-${AGENTTEAMS_ROOT_DIR}/manager}"
+    AGENTTEAMS_HOST_SHARE_DIR="${AGENTTEAMS_HOST_SHARE_DIR:-${AGENTTEAMS_ROOT_DIR}/share}"
+    export AGENTTEAMS_ROOT_DIR AGENTTEAMS_ROOT_DATA_DIR AGENTTEAMS_ROOT_DASHBOARD_DIR
+    export AGENTTEAMS_ENV_FILE AGENTTEAMS_WORKSPACE_DIR AGENTTEAMS_HOST_SHARE_DIR
+
+    if [ "${mode}" = "create" ]; then
+        mkdir -p \
+            "${AGENTTEAMS_ROOT_DATA_DIR}" \
+            "${AGENTTEAMS_ROOT_DASHBOARD_DIR}" \
+            "${AGENTTEAMS_ROOT_DIR}/manager" \
+            "${AGENTTEAMS_ROOT_DIR}/share" \
+            "${AGENTTEAMS_ROOT_DIR}/config"
+        pointer_tmp="${env_pointer}.tmp.$$"
+        if ! (umask 077 && printf '%s\n' "${AGENTTEAMS_ENV_FILE}" > "${pointer_tmp}"); then
+            rm -f -- "${pointer_tmp}"
+            die "Could not write AgentTeams env-file discovery metadata under ${AGENTTEAMS_ROOT_DIR}."
+        fi
+        if ! mv -f -- "${pointer_tmp}" "${env_pointer}"; then
+            rm -f -- "${pointer_tmp}"
+            die "Could not activate AgentTeams env-file discovery metadata under ${AGENTTEAMS_ROOT_DIR}."
+        fi
+    fi
+}
+
+_cleanup_runtime_host_state() {
+    local root_dir="${1:-}"
+    local workspace_dir="${2:-}"
+    local env_file="${3:-}"
+    local cleanup_image="${4:-}"
+
+    _runtime_root_preserves_data "${root_dir}" && return 0
+
+    if [ -n "${workspace_dir}" ] && [ -d "${workspace_dir}" ]; then
+        rm -rf "${workspace_dir}" 2>/dev/null || true
+        if [ -d "${workspace_dir}" ] && [ -n "${cleanup_image}" ]; then
+            log "$(msg uninstall.removing_workspace_elevated)"
+            local workspace_parent workspace_base
+            workspace_parent=$(dirname "${workspace_dir}")
+            workspace_base=$(basename "${workspace_dir}")
+            ${DOCKER_CMD} run --rm --entrypoint sh \
+                -v "${workspace_parent}:/host-parent" \
+                "${cleanup_image}" \
+                -c "rm -rf /host-parent/${workspace_base}" 2>/dev/null || true
+        fi
+    fi
+    if [ -n "${env_file}" ] && [ -f "${env_file}" ]; then
+        rm -f "${env_file}" 2>/dev/null || true
+    fi
+
+    { [ -z "${workspace_dir}" ] || { [ ! -e "${workspace_dir}" ] && [ ! -L "${workspace_dir}" ]; }; } &&
+        { [ -z "${env_file}" ] || { [ ! -e "${env_file}" ] && [ ! -L "${env_file}" ]; }; }
+}
+
+_ensure_bind_backed_volume() {
+    local volume_name="$1"
+    local requested_device="$2"
+    local requested_canonical details driver volume_type volume_options existing_device existing_canonical
+
+    requested_canonical="$(realpath -m -- "${requested_device}")"
+    if ! ${DOCKER_CMD} volume inspect "${volume_name}" >/dev/null 2>&1; then
+        ${DOCKER_CMD} volume create \
+            --driver local \
+            --opt type=none \
+            --opt o=bind \
+            --opt "device=${requested_canonical}" \
+            "${volume_name}" >/dev/null
+    fi
+    details=$(${DOCKER_CMD} volume inspect --format '{{.Driver}}|{{index .Options "type"}}|{{index .Options "o"}}|{{index .Options "device"}}' "${volume_name}" 2>/dev/null) || \
+        die "Could not inspect storage options for volume ${volume_name}."
+
+    IFS='|' read -r driver volume_type volume_options existing_device <<<"${details}"
+    existing_canonical=""
+    if [ -n "${existing_device}" ]; then
+        existing_canonical="$(realpath -m -- "${existing_device}")"
+    fi
+    case ",${volume_options}," in
+        *,bind,*) ;;
+        *) die "Volume ${volume_name} exists but is not a local bind-backed volume for ${requested_canonical}." ;;
+    esac
+    if [ "${driver}" != "local" ] || [ "${volume_type}" != "none" ] || \
+       [ "${existing_canonical}" != "${requested_canonical}" ]; then
+        die "Volume ${volume_name} exists with a different storage binding; expected ${requested_canonical}."
+    fi
+}
+
+if [ "${1:-}" = "uninstall" ]; then
+    _init_runtime_root_layout preserve
+else
+    _init_runtime_root_layout create
+fi
 
 # ============================================================
 # Timezone detection (compatible with Linux and macOS)
@@ -352,6 +497,8 @@ msg() {
         "install.reinstall.warn_env.en") text="   - Env file: %s" ;;
         "install.reinstall.warn_workspace.zh") text="   - Manager 工作空间: %s" ;;
         "install.reinstall.warn_workspace.en") text="   - Manager workspace: %s" ;;
+        "install.reinstall.preserve_root.zh") text="   - 将保留统一根目录、工作空间、配置和 bind 数据: %s" ;;
+        "install.reinstall.preserve_root.en") text="   - Unified root, workspace, config, and bind data will be preserved: %s" ;;
         "install.reinstall.warn_workers.zh") text="   - 所有 worker 容器" ;;
         "install.reinstall.warn_workers.en") text="   - All worker containers" ;;
         "install.reinstall.warn_proxy.zh") text="   - Docker API 代理容器: agentteams-controller" ;;
@@ -360,6 +507,8 @@ msg() {
         "install.reinstall.warn_network.en") text="   - Docker network: agentteams-net" ;;
         "install.reinstall.confirm_type.zh") text="请输入工作空间路径以确认删除（或按 Ctrl+C 取消）:" ;;
         "install.reinstall.confirm_type.en") text="To confirm deletion, please type the workspace path:" ;;
+        "install.reinstall.confirm_root.zh") text="请输入工作空间路径以确认重装；持久化根目录将保留（或按 Ctrl+C 取消）:" ;;
+        "install.reinstall.confirm_root.en") text="Type the workspace path to confirm reinstall; the persistent root will be preserved:" ;;
         "install.reinstall.confirm_path.zh") text="输入路径以确认（或按 Ctrl+C 取消）" ;;
         "install.reinstall.confirm_path.en") text="Type the path to confirm (or press Ctrl+C to cancel)" ;;
         "install.reinstall.path_mismatch.zh") text="路径不匹配。中止重装。输入: '%s'，期望: '%s'" ;;
@@ -1015,6 +1164,8 @@ msg() {
         "uninstall.removing_workspace_elevated.en") text="  Workspace contains root-owned files, cleaning via container..." ;;
         "uninstall.removing_log.zh") text="正在移除日志文件: %s" ;;
         "uninstall.removing_log.en") text="Removing log file: %s" ;;
+        "uninstall.preserve_root.zh") text="已保留统一根目录及其配置和数据: %s" ;;
+        "uninstall.preserve_root.en") text="Preserved unified root with its configuration and data: %s" ;;
         "uninstall.done.zh") text="AgentTeams 已卸载。" ;;
         "uninstall.done.en") text="AgentTeams has been uninstalled." ;;
         # --- Error messages ---
@@ -1345,6 +1496,7 @@ read_secret() {
 load_current_params_from_env() {
     local env_file="${AGENTTEAMS_ENV_FILE:-${HOME}/agentteams-manager.env}"
     if [ -f "${env_file}" ]; then
+        [ -z "${AGENTTEAMS_ROOT_DIR:+x}" ] && AGENTTEAMS_ROOT_DIR="$(grep '^AGENTTEAMS_ROOT_DIR=' "${env_file}" 2>/dev/null | cut -d= -f2- | tr -d '\r')"
         [ -z "${AGENTTEAMS_LLM_PROVIDER:+x}" ] && AGENTTEAMS_LLM_PROVIDER="$(grep '^AGENTTEAMS_LLM_PROVIDER=' "${env_file}" 2>/dev/null | cut -d= -f2- | tr -d '\r')"
         [ -z "${AGENTTEAMS_OPENAI_BASE_URL:+x}" ] && AGENTTEAMS_OPENAI_BASE_URL="$(grep '^AGENTTEAMS_OPENAI_BASE_URL=' "${env_file}" 2>/dev/null | cut -d= -f2- | tr -d '\r')"
         [ -z "${AGENTTEAMS_DEFAULT_MODEL:+x}" ] && AGENTTEAMS_DEFAULT_MODEL="$(grep '^AGENTTEAMS_DEFAULT_MODEL=' "${env_file}" 2>/dev/null | cut -d= -f2- | tr -d '\r')"
@@ -1926,8 +2078,10 @@ step_existing() {
         2|reinstall)
             log "$(msg install.reinstall.performing)"
             local existing_workspace=""
+            local existing_root="${AGENTTEAMS_ROOT_DIR:-}"
             if [ -f "${existing_env}" ]; then
                 existing_workspace=$(grep '^AGENTTEAMS_WORKSPACE_DIR=' "${existing_env}" 2>/dev/null | cut -d= -f2-)
+                [ -n "${existing_root}" ] || existing_root=$(grep '^AGENTTEAMS_ROOT_DIR=' "${existing_env}" 2>/dev/null | cut -d= -f2-)
             fi
             [ -z "${existing_workspace}" ] && existing_workspace="${HOME}/agentteams-manager"
             echo ""
@@ -1938,14 +2092,22 @@ step_existing() {
             done
             echo ""
             echo -e "\033[31m$(msg install.reinstall.warn_delete)\033[0m"
-            echo -e "\033[31m$(msg install.reinstall.warn_volume)\033[0m"
-            echo -e "\033[31m$(msg install.reinstall.warn_env "${existing_env}")\033[0m"
-            echo -e "\033[31m$(msg install.reinstall.warn_workspace "${existing_workspace}")\033[0m"
+            if _runtime_root_preserves_data "${existing_root}"; then
+                echo -e "\033[33m$(msg install.reinstall.preserve_root "${existing_root}")\033[0m"
+            else
+                echo -e "\033[31m$(msg install.reinstall.warn_volume)\033[0m"
+                echo -e "\033[31m$(msg install.reinstall.warn_env "${existing_env}")\033[0m"
+                echo -e "\033[31m$(msg install.reinstall.warn_workspace "${existing_workspace}")\033[0m"
+            fi
             echo -e "\033[31m$(msg install.reinstall.warn_workers)\033[0m"
             echo -e "\033[31m$(msg install.reinstall.warn_proxy)\033[0m"
             echo -e "\033[31m$(msg install.reinstall.warn_network)\033[0m"
             echo ""
-            echo -e "\033[31m$(msg install.reinstall.confirm_type)\033[0m"
+            if _runtime_root_preserves_data "${existing_root}"; then
+                echo -e "\033[33m$(msg install.reinstall.confirm_root)\033[0m"
+            else
+                echo -e "\033[31m$(msg install.reinstall.confirm_type)\033[0m"
+            fi
             echo -e "\033[31m  ${existing_workspace}\033[0m"
             echo ""
             local CONFIRM_PATH
@@ -1970,20 +2132,27 @@ step_existing() {
                 log "$(msg install.reinstall.removing_network)"
                 ${DOCKER_CMD} network rm agentteams-net 2>/dev/null || true
             fi
-            if ${DOCKER_CMD} volume ls -q | grep -q "^agentteams-data$"; then
+            if ! _runtime_root_preserves_data "${existing_root}" && \
+               ${DOCKER_CMD} volume ls -q | grep -q "^agentteams-data$"; then
                 log "$(msg install.reinstall.removing_volume)"
                 ${DOCKER_CMD} volume rm agentteams-data 2>/dev/null || log "$(msg install.reinstall.warn_volume_fail)"
             fi
-            if [ -d "${existing_workspace}" ]; then
-                log "$(msg install.reinstall.removing_workspace "${existing_workspace}")"
-                rm -rf "${existing_workspace}" || die "$(msg install.reinstall.failed_rm_workspace)"
+            if ! _runtime_root_preserves_data "${existing_root}"; then
+                if [ -d "${existing_workspace}" ]; then
+                    log "$(msg install.reinstall.removing_workspace "${existing_workspace}")"
+                fi
+                if [ -f "${existing_env}" ]; then
+                    log "$(msg install.reinstall.removing_env "${existing_env}")"
+                fi
+            else
+                log "$(msg install.reinstall.preserve_root "${existing_root}")"
             fi
-            if [ -f "${existing_env}" ]; then
-                log "$(msg install.reinstall.removing_env "${existing_env}")"
-                rm -f "${existing_env}"
+            _cleanup_runtime_host_state "${existing_root}" "${existing_workspace}" "${existing_env}" || \
+                die "$(msg install.reinstall.failed_rm_workspace)"
+            if ! _runtime_root_preserves_data "${existing_root}"; then
+                unset AGENTTEAMS_WORKSPACE_DIR
             fi
             log "$(msg install.reinstall.cleanup_done)"
-            unset AGENTTEAMS_WORKSPACE_DIR
             return 0
             ;;
         3|cancel|*)
@@ -3223,7 +3392,11 @@ _start_dashboard() {
     fi
 
     # Create persistent data volume (for future use)
-    ${DOCKER_CMD} volume create agentteams-dashboard-data >/dev/null 2>&1 || true
+    if _runtime_root_enabled; then
+        _ensure_bind_backed_volume "agentteams-dashboard-data" "${AGENTTEAMS_ROOT_DASHBOARD_DIR}"
+    else
+        ${DOCKER_CMD} volume create agentteams-dashboard-data >/dev/null 2>&1 || true
+    fi
 
     ${DOCKER_CMD} run -d \
         --name "${DASHBOARD_CONTAINER}" \
@@ -3279,7 +3452,7 @@ install_manager() {
     fi
 
     # Orphan volume detection (only when no env file — step_existing handles the env-file case)
-    if [ ! -f "${existing_env}" ]; then
+    if [ ! -f "${existing_env}" ] && ! _runtime_root_enabled; then
         local data_vol="${AGENTTEAMS_DATA_DIR:-agentteams-data}"
         if ${DOCKER_CMD} volume ls -q | grep -q "^${data_vol}$"; then
             echo ""
@@ -3356,6 +3529,9 @@ install_manager() {
         fi
     done
     # ── End state machine ──────────────────────────────────────────────────────
+
+    # An existing env file can enable root mode during the state machine.
+    _init_runtime_root_layout create
 
     # Post-machine defaults for any steps that were skipped
     AGENTTEAMS_DATA_DIR="${AGENTTEAMS_DATA_DIR:-agentteams-data}"
@@ -3519,6 +3695,7 @@ JVM_ARGS=${JVM_ARGS:-}
 HIGRESS_ADMIN_WASM_PLUGIN_IMAGE_REGISTRY=${AGENTTEAMS_REGISTRY}
 
 # Data persistence
+AGENTTEAMS_ROOT_DIR=${AGENTTEAMS_ROOT_DIR:-}
 AGENTTEAMS_DATA_DIR=${AGENTTEAMS_DATA_DIR:-agentteams-data}
 # Manager workspace (skills, memory, state — host-editable)
 AGENTTEAMS_WORKSPACE_DIR=${AGENTTEAMS_WORKSPACE_DIR:-}
@@ -3566,7 +3743,9 @@ EOF
     fi
 
     # Create the data volume if it doesn't already exist (reuse on reinstall)
-    if ! ${DOCKER_CMD} volume ls -q | grep -q "^${AGENTTEAMS_DATA_DIR}$"; then
+    if _runtime_root_enabled; then
+        _ensure_bind_backed_volume "${AGENTTEAMS_DATA_DIR}" "${AGENTTEAMS_ROOT_DATA_DIR}"
+    elif ! ${DOCKER_CMD} volume ls -q | grep -q "^${AGENTTEAMS_DATA_DIR}$"; then
         ${DOCKER_CMD} volume create "${AGENTTEAMS_DATA_DIR}" > /dev/null
     fi
 
@@ -3893,7 +4072,7 @@ CREDEOF
             -e "${_ctrl_env_prefix}MATRIX_E2EE=${AGENTTEAMS_MATRIX_E2EE:-0}"
             -e "${_ctrl_env_prefix}MINIO_ENDPOINT=http://127.0.0.1:9000"
             -e "${_ctrl_env_prefix}MINIO_BUCKET=agentteams-storage"
-            -e "${_ctrl_env_prefix}STORAGE_PREFIX=agentteams/agentteams-storage"
+            -e "${_ctrl_env_prefix}STORAGE_PREFIX=$(_controller_storage_prefix "${AGENTTEAMS_VERSION}")"
             -e "${_ctrl_env_prefix}FS_ENDPOINT=http://127.0.0.1:9000"
             -e "${_ctrl_env_prefix}AI_GATEWAY_URL=http://${_aigw_domain}"
             -e "${_ctrl_env_prefix}CONTROLLER_URL=http://agentteams-controller:8090"
@@ -4531,10 +4710,11 @@ uninstall_agentteams() {
     local env_file="${AGENTTEAMS_ENV_FILE:-${HOME}/agentteams-manager.env}"
     [ ! -f "${env_file}" ] && [ -f "./agentteams-manager.env" ] && env_file="./agentteams-manager.env"
 
-    local data_dir="" workspace_dir=""
+    local data_dir="" workspace_dir="" root_dir="${AGENTTEAMS_ROOT_DIR:-}"
     if [ -f "${env_file}" ]; then
         data_dir=$(grep '^AGENTTEAMS_DATA_DIR=' "${env_file}" 2>/dev/null | cut -d= -f2- || true)
         workspace_dir=$(grep '^AGENTTEAMS_WORKSPACE_DIR=' "${env_file}" 2>/dev/null | cut -d= -f2- || true)
+        [ -n "${root_dir}" ] || root_dir=$(grep '^AGENTTEAMS_ROOT_DIR=' "${env_file}" 2>/dev/null | cut -d= -f2- || true)
     fi
 
     # Remove Docker volume
@@ -4550,27 +4730,16 @@ uninstall_agentteams() {
         ${DOCKER_CMD} network rm agentteams-net >/dev/null 2>&1 || true
     fi
 
-    # Remove workspace directory
-    if [ -n "${workspace_dir}" ] && [ -d "${workspace_dir}" ]; then
+    # Remove workspace and env-file host state
+    if ! _runtime_root_preserves_data "${root_dir}" && [ -n "${workspace_dir}" ] && [ -d "${workspace_dir}" ]; then
         log "$(msg uninstall.removing_workspace "${workspace_dir}")"
-        rm -rf "${workspace_dir}" 2>/dev/null || true
-        if [ -d "${workspace_dir}" ]; then
-            log "$(msg uninstall.removing_workspace_elevated)"
-            local _parent _base
-            _parent=$(dirname "${workspace_dir}")
-            _base=$(basename "${workspace_dir}")
-            local _rm_image="${manager_image:-busybox}"
-            ${DOCKER_CMD} run --rm --entrypoint sh \
-                -v "${_parent}:/host-parent" \
-                "${_rm_image}" \
-                -c "rm -rf /host-parent/${_base}" 2>/dev/null || true
-        fi
     fi
-
-    # Remove env file
-    if [ -f "${env_file}" ]; then
+    if ! _runtime_root_preserves_data "${root_dir}" && [ -f "${env_file}" ]; then
         log "$(msg uninstall.removing_env "${env_file}")"
-        rm -f "${env_file}"
+    fi
+    _cleanup_runtime_host_state "${root_dir}" "${workspace_dir}" "${env_file}" "${manager_image:-busybox}" || true
+    if _runtime_root_preserves_data "${root_dir}"; then
+        log "$(msg uninstall.preserve_root "${root_dir}")"
     fi
 
     # Remove install log
@@ -4625,6 +4794,7 @@ case "${1:-}" in
     dashboard)
         check_container_runtime
         load_current_params_from_env
+        _init_runtime_root_layout create
         AGENTTEAMS_DASHBOARD="${AGENTTEAMS_DASHBOARD:-1}"
         AGENTTEAMS_DASHBOARD_VERSION="${AGENTTEAMS_DASHBOARD_VERSION:-v1.2.0-beta.1}"
         AGENTTEAMS_PORT_DASHBOARD="${AGENTTEAMS_PORT_DASHBOARD:-13000}"

@@ -8,6 +8,9 @@ logs/
 # Debug log exports
 debug-log/
 
+# Local cached-subagent-harness runtime state and review evidence
+/.agent-harness/
+
 # IDE / Kiro workspace files
 .kiro/
 .idea/

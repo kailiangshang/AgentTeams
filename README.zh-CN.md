@@ -102,6 +102,17 @@ Set-ExecutionPolicy Bypass -Scope Process -Force; $wc=New-Object Net.WebClient; 
 第十二步：浏览器中，输入 http://127.0.0.1:18088/#/login，登录 Element，输入用户名和密码，就可以玩龙虾了，告诉 Manager 创建 Worker 并分配任务。
 ![登录](https://img.alicdn.com/imgextra/i1/O1CN01C5NvV41P6msPuucrs_!!6000000001792-2-tps-2748-1224.png)
 
+### 可选：统一持久化根目录（Linux）
+
+如需把所有持久化状态集中到一个宿主机目录，可设置非 `/` 的绝对路径：
+
+```bash
+AGENTTEAMS_ROOT_DIR=/srv/agentteams \
+  bash <(curl -sSL https://raw.githubusercontent.com/agentscope-ai/AgentTeams/main/install/agentteams-install.sh)
+```
+
+安装器会创建 `data`、`dashboard`、`manager`、`share`、`config` 子目录；其中前两个目录分别作为现有命名卷 `agentteams-data` 和 `agentteams-dashboard-data` 的 bind 存储。若同名卷不是 bind 卷或指向其他路径，安装器会停止，不会自动迁移或删除该卷。升级、Dashboard 管理和卸载时都必须继续传入同一个 `AGENTTEAMS_ROOT_DIR`。根目录模式下，卸载和全新重装会保留根目录、Manager 工作空间、配置和数据；未设置该变量时保持原有行为。完整说明见 [install/README.md](install/README.md#unified-persistent-root-linux-optional)。
+
 ⚠️ **注意：AgentTeams 内置了 Higress AI 网关，负责模型 API Key 管理以及入口流量的安全管控。模型 API Key 的切换、新增，以及路由、域名、证书管理，均可在 Higress 控制台管理。**
 ![网关](https://img.alicdn.com/imgextra/i3/O1CN01dNJz4x1yJcWjHGuVj_!!6000000006558-0-tps-1596-180.jpg)
 
@@ -133,7 +144,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/agentscope-ai/AgentTeams/mai
 Set-ExecutionPolicy Bypass -Scope Process -Force; $wc=New-Object Net.WebClient; $wc.Encoding=[Text.Encoding]::UTF8; $s=$wc.DownloadString('https://raw.githubusercontent.com/agentscope-ai/AgentTeams/main/install/agentteams-install.ps1'); & ([scriptblock]::Create($s)) uninstall
 ```
 
-将移除所有 AgentTeams 容器（Manager、Worker、docker-proxy）、Docker 卷、网络、env 文件、工作空间目录和安装日志。
+未设置 `AGENTTEAMS_ROOT_DIR` 时，将移除所有 AgentTeams 容器（Manager、Worker、docker-proxy）、Docker 卷、网络、env 文件、工作空间目录和安装日志。根目录模式只清理运行时对象，保留所配置根目录中的数据和配置。
 
 ## Kubernetes 部署（Helm）
 

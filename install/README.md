@@ -15,6 +15,29 @@ One-click installation script for AgentTeams Manager and Worker Agents.
 bash <(curl -fsSL https://raw.githubusercontent.com/agentscope-ai/AgentTeams/main/install/agentteams-install.sh)
 ```
 
+### Unified Persistent Root (Linux, Optional)
+
+Set a non-root absolute `AGENTTEAMS_ROOT_DIR` to keep all persistent state under one host directory:
+
+```bash
+AGENTTEAMS_ROOT_DIR=/srv/agentteams \
+  bash <(curl -fsSL https://raw.githubusercontent.com/agentscope-ai/AgentTeams/main/install/agentteams-install.sh)
+```
+
+The installer canonicalizes the root and creates:
+
+| Path | Purpose |
+|------|---------|
+| `/srv/agentteams/data` | Controller/MinIO data behind the `agentteams-data` named volume |
+| `/srv/agentteams/dashboard` | Dashboard database behind the `agentteams-dashboard-data` named volume |
+| `/srv/agentteams/manager` | Manager workspace |
+| `/srv/agentteams/share` | Host share exposed to agents |
+| `/srv/agentteams/config` | Default `agentteams-manager.env` and env-file discovery metadata |
+
+The named volumes remain part of the container contract, but use local bind storage at the paths above. If a same-name volume is ordinary storage or is bound to another host path, installation stops without migrating or deleting it. Explicit `AGENTTEAMS_ENV_FILE`, `AGENTTEAMS_WORKSPACE_DIR`, and `AGENTTEAMS_HOST_SHARE_DIR` values still override their derived defaults. The installer records the canonical env-file path in `config/agentteams-env-file.path`, so a later invocation with only the same root can rediscover a custom `AGENTTEAMS_ENV_FILE` without scanning other host directories. An explicit env-file override always wins and updates this one-line pointer; invalid pointer metadata stops the installer before it uses the path.
+
+Pass the same `AGENTTEAMS_ROOT_DIR` on every install, upgrade, dashboard, and uninstall invocation so the installer can find the configuration under an arbitrary root. Uninstall or clean reinstall can remove containers and named-volume handles, but preserves the root tree, workspace, configuration, and bind-mounted data. With `AGENTTEAMS_ROOT_DIR` unset, existing paths and cleanup behavior are unchanged.
+
 ### Windows (PowerShell 7+)
 
 ```powershell
@@ -146,6 +169,7 @@ $env:AGENTTEAMS_LLM_API_KEY = "your-api-key"
 | `AGENTTEAMS_PORT_CONSOLE` | Higress console port | `18001` |
 | `AGENTTEAMS_MATRIX_DOMAIN` | Matrix domain | `matrix-local.agentteams.io:18080` |
 | `AGENTTEAMS_DATA_DIR` | Data directory | Docker volume |
+| `AGENTTEAMS_ROOT_DIR` | Linux host root for all persistent state (absolute, not `/`) | *(unset)* |
 | `AGENTTEAMS_WORKSPACE_DIR` | Manager workspace | `~/agentteams-manager` |
 | `AGENTTEAMS_VERSION` | Image tag | `latest` |
 | `AGENTTEAMS_REGISTRY` | Image registry | *(auto-detected by timezone)* |

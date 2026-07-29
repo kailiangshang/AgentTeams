@@ -345,6 +345,17 @@ You have successfully completed all 10 verification steps for AgentTeams. Your A
 
 --
 
+## Optional: One Persistent Root on Linux
+
+Set an absolute path other than `/` to place persistent state under one host root:
+
+```bash
+AGENTTEAMS_ROOT_DIR=/srv/agentteams \
+  bash <(curl -fsSL https://raw.githubusercontent.com/agentscope-ai/AgentTeams/main/install/agentteams-install.sh)
+```
+
+The installer creates `data`, `dashboard`, `manager`, `share`, and `config`. It bind-backs the existing data and dashboard named volumes to the first two directories and refuses a same-name volume that is ordinary or points elsewhere. Pass the same variable on every later invocation. If you explicitly place `AGENTTEAMS_ENV_FILE` elsewhere, `config/agentteams-env-file.path` records its canonical path so root-only later invocations find it directly. Root-mode uninstall/reinstall preserves the root tree and configuration; behavior is unchanged when the variable is unset.
+
 ## Uninstall
 
 To completely remove AgentTeams and all its data:
@@ -353,4 +364,4 @@ To completely remove AgentTeams and all its data:
 bash <(curl -fsSL https://raw.githubusercontent.com/agentscope-ai/AgentTeams/main/install/agentteams-install.sh) uninstall
 ```
 
-This matches `install/agentteams-install.sh uninstall`: it stops and removes **`agentteams-manager`**, all **`agentteams-worker-*`** (and other worker) containers, **`agentteams-controller`** (embedded Higress / Tuwunel / MinIO / Element Web), optional **`agentteams-docker-proxy`**, the **`agentteams-data`** Docker volume, your **`agentteams-manager.env`** file, the workspace directory, the **`agentteams-net`** network, and the install log.
+Without `AGENTTEAMS_ROOT_DIR`, this matches `install/agentteams-install.sh uninstall`: it stops and removes **`agentteams-manager`**, all **`agentteams-worker-*`** (and other worker) containers, **`agentteams-controller`** (embedded Higress / Tuwunel / MinIO / Element Web), optional **`agentteams-docker-proxy`**, the **`agentteams-data`** Docker volume, your **`agentteams-manager.env`** file, the workspace directory, the **`agentteams-net`** network, and the install log. Root mode preserves the configured host root and its contents.

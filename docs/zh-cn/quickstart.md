@@ -327,6 +327,17 @@ Alice 使用 `mcporter` 调用 Higress 托管的 GitHub MCP Server。MCP Server 
 
 ---
 
+## 可选：Linux 统一持久化根目录
+
+设置一个非 `/` 的绝对路径，可将持久化状态统一放在一个宿主机根目录下：
+
+```bash
+AGENTTEAMS_ROOT_DIR=/srv/agentteams \
+  bash <(curl -fsSL https://raw.githubusercontent.com/agentscope-ai/AgentTeams/main/install/agentteams-install.sh)
+```
+
+安装器会创建 `data`、`dashboard`、`manager`、`share`、`config`，并将现有的数据卷和 Dashboard 卷 bind 到前两个目录。若同名卷不是 bind 卷或指向其他路径，安装会停止。后续每次调用都需传入同一变量。若显式将 `AGENTTEAMS_ENV_FILE` 放在其他位置，安装器会把其规范化路径记录在 `config/agentteams-env-file.path`，后续仅传入根目录也能直接找到该文件。根目录模式下卸载/全新重装会保留根目录和配置；未设置变量时行为不变。
+
 ## 卸载
 
 彻底移除 AgentTeams 及其数据：
@@ -335,4 +346,4 @@ Alice 使用 `mcporter` 调用 Higress 托管的 GitHub MCP Server。MCP Server 
 bash <(curl -fsSL https://raw.githubusercontent.com/agentscope-ai/AgentTeams/main/install/agentteams-install.sh) uninstall
 ```
 
-与 `install/agentteams-install.sh uninstall` 行为一致：停止并删除 **`agentteams-manager`**、所有 **`agentteams-worker-*`**（及其他 Worker）容器、**`agentteams-controller`**（内嵌 Higress / Tuwunel / MinIO / Element Web）、可选 **`agentteams-docker-proxy`**、**`agentteams-data`** 数据卷、**`agentteams-manager.env`**、工作空间目录、**`agentteams-net`** 网络及安装日志。
+未设置 `AGENTTEAMS_ROOT_DIR` 时，与 `install/agentteams-install.sh uninstall` 行为一致：停止并删除 **`agentteams-manager`**、所有 **`agentteams-worker-*`**（及其他 Worker）容器、**`agentteams-controller`**（内嵌 Higress / Tuwunel / MinIO / Element Web）、可选 **`agentteams-docker-proxy`**、**`agentteams-data`** 数据卷、**`agentteams-manager.env`**、工作空间目录、**`agentteams-net`** 网络及安装日志。根目录模式会保留所配置宿主机根目录及其内容。
